@@ -1,0 +1,121 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 5/6 - Bastion Hosts
+  Jumphost do zarzadzania zasobami w sieciach prywatnych (SSH tunneling).
+  PRODUCTION: 2 Bastiony (jeden na AZ) dla HA.
+  TEST/DEVELOPER: 1 Bastion (redukcja kosztow).
+  Dostep przez SSH z uzyciem Key Pair.
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+
+  Environment:
+    Type: String
+    AllowedValues: [TEST, DEVELOPER, PRODUCTION]
+    Default: TEST
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+
+Conditions:
+  IsProduction: !Equals [!Ref Environment, PRODUCTION]
+
+Resources:
+
+  BastionEIP1:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-bastion-eip-1'
+
+  BastionEIP2:
+    Type: AWS::EC2::EIP
+    Condition: IsProduction
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-bastion-eip-2'
+
+  BastionInstance1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      KeyName: !Ref KeyPairName
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-PublicSubnet1'
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-BastionSGId'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -xe
+          dnf update -y
+          dnf install -y mysql
+          dnf install -y ec2-instance-connect
+          echo "Bastion Host 1 gotowy - ${ProjectPrefix} / ${Environment}" > /etc/motd
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-bastion-1'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Role
+          Value: bastion
+
+  BastionEIPAssociation1:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref BastionInstance1
+      EIP: !Ref BastionEIP1
+
+  BastionInstance2:
+    Type: AWS::EC2::Instance
+    Condition: IsProduction
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      KeyName: !Ref KeyPairName
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-PublicSubnet2'
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-BastionSGId'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -xe
+          dnf update -y
+          dnf install -y mysql
+          dnf install -y ec2-instance-connect
+          echo "Bastion Host 2 gotowy - ${ProjectPrefix} / ${Environment}" > /etc/motd
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-bastion-2'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Role
+          Value: bastion
+
+  BastionEIPAssociation2:
+    Type: AWS::EC2::EIPAssociation
+    Condition: IsProduction
+    Properties:
+      InstanceId: !Ref BastionInstance2
+      EIP: !Ref BastionEIP2
+
+Outputs:
+  BastionPublicIP1:
+    Value: !Ref BastionEIP1
+    Export:
+      Name: !Sub '${ProjectPrefix}-BastionIP1'
+
+  BastionPublicIP2:
+    Condition: IsProduction
+    Value: !Ref BastionEIP2
+    Export:
+      Name: !Sub '${ProjectPrefix}-BastionIP2'
+
+  SSHCommand:
+    Value: !Sub 'ssh -i <twoj-klucz>.pem ec2-user@${BastionEIP1}'

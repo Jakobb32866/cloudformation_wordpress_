@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 4/6 - Database (RDS MySQL)
+  TEST/DEVELOPER: Single-AZ (redukcja kosztow)
+  PRODUCTION:     Multi-AZ (automatyczny failover, replikacja synchroniczna)
+  Haslo przechowywane w AWS Secrets Manager - nie wyeksponowane w parametrach stacka.
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+
+  Environment:
+    Type: String
+    AllowedValues: [TEST, DEVELOPER, PRODUCTION]
+    Default: TEST
+
+  DBName:
+    Type: String
+    Default: wordpressdb
+    Description: Nazwa bazy danych WordPress
+
+  DBUser:
+    Type: String
+    Default: wpuser
+    Description: Uzytkownik administracyjny bazy danych
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: '[a-zA-Z0-9!#$%^&*()_+=-]+'
+    ConstraintDescription: Minimum 8 znakow, bez znakow specjalnych @, /, "
+    Description: Haslo do bazy danych (min 8 znakow)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAPPINGS - konfiguracja per srodowisko
+# ─────────────────────────────────────────────────────────────────────────────
+Mappings:
+  EnvironmentConfig:
+    TEST:
+      DBInstanceClass: db.t3.micro
+      MultiAZ: false
+      BackupRetentionDays: 1
+      DeletionProtection: false
+      AllocatedStorage: '20'
+    DEVELOPER:
+      DBInstanceClass: db.t3.small
+      MultiAZ: false
+      BackupRetentionDays: 3
+      DeletionProtection: false
+      AllocatedStorage: '20'
+    PRODUCTION:
+      DBInstanceClass: db.t3.medium
+      MultiAZ: true
+      BackupRetentionDays: 7
+      DeletionProtection: false
+      AllocatedStorage: '50'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONDITIONS
+# ─────────────────────────────────────────────────────────────────────────────
+Conditions:
+  IsProduction: !Equals [!Ref Environment, PRODUCTION]
+
+Resources:
+
+  # ── SECRETS MANAGER - haslo bazy danych ──────────────────────────────────
+  # Haslo przechowywane bezpiecznie w Secrets Manager.
+  # EC2 instancje pobieraja je przez IAM Role w czasie uruchamiania.
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectPrefix}/db/password'
+      Description: !Sub 'Haslo RDS MySQL dla ${ProjectPrefix}'
+      SecretString: !Sub |
+        {
+          "username": "${DBUser}",
+          "password": "${DBPassword}",
+          "dbname": "${DBName}"
+        }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── DB SUBNET GROUP ───────────────────────────────────────────────────────
+  # Wymagany przez RDS - definiuje podsieci, w ktorych moga byc umieszczone instancje DB.
+  # Obie podsieci DB (AZ1 + AZ2) wymagane dla Multi-AZ.
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectPrefix}-db-subnet-group'
+      DBSubnetGroupDescription: !Sub 'Subnet group dla RDS ${ProjectPrefix}'
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateDBSubnet1'
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateDBSubnet2'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-db-subnet-group'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── RDS MYSQL INSTANCE ────────────────────────────────────────────────────
+  # Engine: MySQL 8.0 (kompatybilny z WordPress 6.x)
+  # Storage: gp3 (lepsza wydajnosc niz gp2 przy tym samym koszcie)
+  # StorageEncrypted: true - szyfrowanie danych at-rest
+  # PubliclyAccessible: false - baza dostepna tylko z VPC
+  DBInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectPrefix}-db'
+      DBName: !Ref DBName
+      MasterUsername: !Ref DBUser
+      MasterUserPassword: !Ref DBPassword
+      DBInstanceClass: !FindInMap [EnvironmentConfig, !Ref Environment, DBInstanceClass]
+      Engine: mysql
+      EngineVersion: '8.0'
+      AllocatedStorage: !FindInMap [EnvironmentConfig, !Ref Environment, AllocatedStorage]
+      StorageType: gp3
+      StorageEncrypted: true
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-DBSGId'
+      MultiAZ: !FindInMap [EnvironmentConfig, !Ref Environment, MultiAZ]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !FindInMap [EnvironmentConfig, !Ref Environment, BackupRetentionDays]
+      DeletionProtection: !FindInMap [EnvironmentConfig, !Ref Environment, DeletionProtection]
+      EnableCloudwatchLogsExports:
+        - error
+        - slowquery
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-db'
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  DBEndpoint:
+    Value: !GetAtt DBInstance.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBEndpoint'
+
+  DBPort:
+    Value: !GetAtt DBInstance.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBPort'
+
+  DBName:
+    Value: !Ref DBName
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBName'
+
+  DBUser:
+    Value: !Ref DBUser
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBUser'
+
+  DBSecretArn:
+    Value: !Ref DBSecret
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBSecretArn'

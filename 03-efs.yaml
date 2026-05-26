@@ -1,0 +1,98 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 3/6 - Elastic File System
+  Wspoldzielony system plikow NFS dla wszystkich instancji WordPress w ASG.
+  Mount Targets w obu AZ zapewniaja dostepnosc przy awarii jednej strefy.
+  Pliki WordPress (wp-content, wp-config.php) sa wspolne dla wszystkich wezlow.
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+
+  Environment:
+    Type: String
+    AllowedValues: [TEST, DEVELOPER, PRODUCTION]
+    Default: TEST
+
+Resources:
+
+  # ── EFS FILE SYSTEM ───────────────────────────────────────────────────────
+  # Szyfrowanie at-rest (KMS managed key) dla bezpieczenstwa danych.
+  # PerformanceMode: generalPurpose - optymalny dla niskoopoznieniowych operacji I/O
+  # ThroughputMode: bursting - automatyczne skalowanie przepustowosci
+  EFSFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      LifecyclePolicies:
+        - TransitionToIA: AFTER_30_DAYS
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-efs'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+  # ── MOUNT TARGET AZ1 ─────────────────────────────────────────────────────
+  # Mount target umieszczony w prywatnej podsieci aplikacyjnej AZ1.
+  # WordPress instancje w tej AZ komunikuja sie przez lokalny endpoint (nizsze opoznienie).
+  MountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateAppSubnet1'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-EFSSGId'
+
+  # ── MOUNT TARGET AZ2 ─────────────────────────────────────────────────────
+  # Drugi mount target zapewnia dostepnosc przy awarii AZ1.
+  # Rowniez dla PRODUCTION: obie AZ maja lokalne punkty montowania EFS.
+  MountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateAppSubnet2'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-EFSSGId'
+
+  # ── ACCESS POINT ─────────────────────────────────────────────────────────
+  # Access Point definiuje katalog glowny i uprawnienia POSIX dla WordPress.
+  # uid/gid 48 = apache user na Amazon Linux
+  EFSAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      PosixUser:
+        Uid: '48'
+        Gid: '48'
+      RootDirectory:
+        Path: /wordpress
+        CreationInfo:
+          OwnerUid: '48'
+          OwnerGid: '48'
+          Permissions: '755'
+      AccessPointTags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-efs-ap'
+
+Outputs:
+  EFSFileSystemId:
+    Value: !Ref EFSFileSystem
+    Export:
+      Name: !Sub '${ProjectPrefix}-EFSId'
+
+  EFSDnsName:
+    Value: !Sub '${EFSFileSystem}.efs.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${ProjectPrefix}-EFSDns'
+
+  EFSAccessPointId:
+    Value: !Ref EFSAccessPoint
+    Export:
+      Name: !Sub '${ProjectPrefix}-EFSAccessPointId'

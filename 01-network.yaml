@@ -1,0 +1,312 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 1/6 - Network Layer
+  VPC 10.1.0.0/16 z 6 podsieciami /24 (2x public, 2x private-app, 2x private-db)
+  w dwoch AZ. NAT Gateway: 1 dla TEST/DEV, 2 dla PRODUCTION (HA).
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PARAMETERS
+# ─────────────────────────────────────────────────────────────────────────────
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+    Description: Prefix uzywany we wszystkich nazwach zasobow i exportach
+
+  Environment:
+    Type: String
+    AllowedValues: [TEST, DEVELOPER, PRODUCTION]
+    Default: TEST
+    Description: >
+      Srodowisko instalacji. PRODUCTION tworzy 2 NAT GW (jeden na AZ)
+      dla zachowania dzialania przy awarii jednej Availability Zone.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONDITIONS
+# ─────────────────────────────────────────────────────────────────────────────
+Conditions:
+  IsProduction: !Equals [!Ref Environment, PRODUCTION]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RESOURCES
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+
+  # ── VPC ──────────────────────────────────────────────────────────────────
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.1.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-vpc'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+  # ── INTERNET GATEWAY ─────────────────────────────────────────────────────
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-igw'
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── PUBLIC SUBNETS (Bastion + ALB) ───────────────────────────────────────
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-public-az1'
+        - Key: Tier
+          Value: public
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-public-az2'
+        - Key: Tier
+          Value: public
+
+  # ── PRIVATE APP SUBNETS (WordPress EC2) ──────────────────────────────────
+  PrivateAppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-private-app-az1'
+        - Key: Tier
+          Value: private-app
+
+  PrivateAppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-private-app-az2'
+        - Key: Tier
+          Value: private-app
+
+  # ── PRIVATE DB SUBNETS (RDS) ─────────────────────────────────────────────
+  PrivateDBSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.21.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-private-db-az1'
+        - Key: Tier
+          Value: private-db
+
+  PrivateDBSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.1.22.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-private-db-az2'
+        - Key: Tier
+          Value: private-db
+
+  # ── ELASTIC IPs dla NAT ───────────────────────────────────────────────────
+  NatEIP1:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-nat-eip-az1'
+
+  NatEIP2:
+    Type: AWS::EC2::EIP
+    Condition: IsProduction
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-nat-eip-az2'
+
+  # ── NAT GATEWAYS ──────────────────────────────────────────────────────────
+  # TEST/DEVELOPER: 1 NAT GW w AZ1 (kompromis koszt/dostepnosc)
+  # PRODUCTION: 2 NAT GW (jeden na AZ) → brak single point of failure
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP1.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-nat-az1'
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Condition: IsProduction
+    Properties:
+      AllocationId: !GetAtt NatEIP2.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-nat-az2'
+
+  # ── ROUTE TABLE: PUBLIC ───────────────────────────────────────────────────
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-rt-public'
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # ── ROUTE TABLE: PRIVATE AZ1 ─────────────────────────────────────────────
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-rt-private-az1'
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  PrivateAppSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  PrivateDBSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDBSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  # ── ROUTE TABLE: PRIVATE AZ2 ─────────────────────────────────────────────
+  # PRODUCTION: korzysta z NatGateway2 (osobny NAT w AZ2)
+  # TEST/DEVELOPER: korzysta z NatGateway1 (jeden wspolny NAT)
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-rt-private-az2'
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [IsProduction, !Ref NatGateway2, !Ref NatGateway1]
+
+  PrivateAppSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+  PrivateDBSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDBSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OUTPUTS (eksportowane do pozostalych stackow)
+# ─────────────────────────────────────────────────────────────────────────────
+Outputs:
+  VpcId:
+    Value: !Ref VPC
+    Export:
+      Name: !Sub '${ProjectPrefix}-VpcId'
+
+  VpcCidr:
+    Value: !GetAtt VPC.CidrBlock
+    Export:
+      Name: !Sub '${ProjectPrefix}-VpcCidr'
+
+  PublicSubnet1:
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub '${ProjectPrefix}-PublicSubnet1'
+
+  PublicSubnet2:
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub '${ProjectPrefix}-PublicSubnet2'
+
+  PrivateAppSubnet1:
+    Value: !Ref PrivateAppSubnet1
+    Export:
+      Name: !Sub '${ProjectPrefix}-PrivateAppSubnet1'
+
+  PrivateAppSubnet2:
+    Value: !Ref PrivateAppSubnet2
+    Export:
+      Name: !Sub '${ProjectPrefix}-PrivateAppSubnet2'
+
+  PrivateDBSubnet1:
+    Value: !Ref PrivateDBSubnet1
+    Export:
+      Name: !Sub '${ProjectPrefix}-PrivateDBSubnet1'
+
+  PrivateDBSubnet2:
+    Value: !Ref PrivateDBSubnet2
+    Export:
+      Name: !Sub '${ProjectPrefix}-PrivateDBSubnet2'

@@ -1,0 +1,238 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 2/6 - Security Groups
+  Zasada najmniejszych uprawnien (least privilege).
+  Kazda warstwa komunikuje sie tylko z bezposrednimi sasiaDami.
+  Internet → ALB → WordPress → (EFS, RDS) | Bastion → WordPress/RDS
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+
+  BastionAllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >
+      CIDR dozwolony dla SSH do Bastion. Domyslnie 0.0.0.0/0 (dla labs).
+      W PRODUCTION ustawic na konkretny adres IP administratora.
+
+Resources:
+
+  # ── BASTION SECURITY GROUP ────────────────────────────────────────────────
+  # Ingress: SSH z zewnatrz (ograniczony do BastionAllowedCidr)
+  # Egress:  SSH, HTTP, HTTPS, ICMP do zasobow w VPC (10.1.0.0/16)
+  BastionSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectPrefix}-bastion-sg'
+      GroupDescription: Bastion Host - dostep SSH z internetu, komunikacja z prywatnymi zasobami
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref BastionAllowedCidr
+          Description: SSH do Bastion
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: SSH do instancji w VPC
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: HTTP do instancji w VPC
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: HTTPS do instancji w VPC
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: MySQL do bazy danych (administracja)
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: ICMP ping do zasobow w VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-bastion-sg'
+
+  # ── ALB SECURITY GROUP ────────────────────────────────────────────────────
+  # Ingress: HTTP/HTTPS z internetu (0.0.0.0/0)
+  # Egress:  HTTP do podsieci WordPress (tylko porty aplikacji)
+  ALBSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectPrefix}-alb-sg'
+      GroupDescription: Application Load Balancer - przyjmuje ruch HTTP/HTTPS z internetu
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP z internetu
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS z internetu
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 10.1.11.0/24
+          Description: HTTP do WordPress AZ1
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 10.1.12.0/24
+          Description: HTTP do WordPress AZ2
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-alb-sg'
+
+  # ── WORDPRESS EC2 SECURITY GROUP ──────────────────────────────────────────
+  # Ingress: HTTP z ALB, SSH i ICMP z Bastion
+  # Egress:  NFS do EFS, MySQL do RDS, HTTP/HTTPS do internetu (aktualizacje WP)
+  WordPressSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectPrefix}-wordpress-sg'
+      GroupDescription: WordPress EC2 - odbiera ruch z ALB, komunikuje sie z EFS i RDS
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSG
+          Description: HTTP z ALB
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          SourceSecurityGroupId: !Ref BastionSG
+          Description: SSH z Bastion
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          SourceSecurityGroupId: !Ref BastionSG
+          Description: ICMP z Bastion
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: NFS do EFS (port 2049)
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: MySQL do RDS
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP do internetu (pobieranie WP, pluginow)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS do internetu (aktualizacje, licencje)
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-wordpress-sg'
+
+  # ── EFS SECURITY GROUP ────────────────────────────────────────────────────
+  # Ingress: NFS tylko z WordPress EC2
+  # Egress:  brak (EFS nie inicjuje polaczen wychodzacych)
+  EFSSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectPrefix}-efs-sg'
+      GroupDescription: EFS Mount Targets - akceptuje NFS wylacznie z WordPress EC2
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref WordPressSG
+          Description: NFS z WordPress instancji
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectPrefix}-VpcCidr'
+          Description: NFS odpowiedzi do klientow
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-efs-sg'
+
+  # ── DATABASE SECURITY GROUP ───────────────────────────────────────────────
+  # Ingress: MySQL z WordPress EC2 i z Bastion (administracja)
+  # Egress:  brak (RDS nie inicjuje polaczen wychodzacych)
+  DBSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectPrefix}-db-sg'
+      GroupDescription: RDS MySQL - akceptuje polaczenia tylko z WordPress i Bastion
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WordPressSG
+          Description: MySQL z WordPress EC2
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref BastionSG
+          Description: MySQL z Bastion (administracja DBA)
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-db-sg'
+
+Outputs:
+  BastionSGId:
+    Value: !Ref BastionSG
+    Export:
+      Name: !Sub '${ProjectPrefix}-BastionSGId'
+
+  ALBSGId:
+    Value: !Ref ALBSG
+    Export:
+      Name: !Sub '${ProjectPrefix}-ALBSGId'
+
+  WordPressSGId:
+    Value: !Ref WordPressSG
+    Export:
+      Name: !Sub '${ProjectPrefix}-WordPressSGId'
+
+  EFSSGId:
+    Value: !Ref EFSSG
+    Export:
+      Name: !Sub '${ProjectPrefix}-EFSSGId'
+
+  DBSGId:
+    Value: !Ref DBSG
+    Export:
+      Name: !Sub '${ProjectPrefix}-DBSGId'

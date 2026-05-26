@@ -1,0 +1,363 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Project 3 | Stack 6/6 - Application Layer
+  Launch Template z UserData instalujacym WordPress automatycznie.
+  ALB z health-check → tylko zdrowe instancje odbieraja ruch.
+  ASG skaluje poziomo wedlug srodowiska i obciazenia CPU.
+  Uzywa LabInstanceProfile z AWS Academy (brak uprawnien do tworzenia iam:Role).
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: wp-proj3
+
+  Environment:
+    Type: String
+    AllowedValues: [TEST, DEVELOPER, PRODUCTION]
+    Default: TEST
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Key Pair dla SSH dostepu (przez Bastion)
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Haslo do bazy danych (musi byc identyczne jak w stack 04-database)
+
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: >
+      Nazwa istniejacego Instance Profile z AWS Academy.
+      Domyslnie LabInstanceProfile - nie zmieniaj w srodowisku Academy.
+
+Mappings:
+  EnvironmentConfig:
+    TEST:
+      InstanceType: t3.micro
+      ASGMin: 1
+      ASGMax: 3
+      ASGDesired: 1
+      ScalingCPUTarget: 50
+    DEVELOPER:
+      InstanceType: t3.small
+      ASGMin: 2
+      ASGMax: 3
+      ASGDesired: 2
+      ScalingCPUTarget: 60
+    PRODUCTION:
+      InstanceType: t3.medium
+      ASGMin: 2
+      ASGMax: 6
+      ASGDesired: 2
+      ScalingCPUTarget: 70
+
+Conditions:
+  IsProduction: !Equals [!Ref Environment, PRODUCTION]
+
+Resources:
+
+  # ── LAUNCH TEMPLATE ───────────────────────────────────────────────────────
+  WordPressLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectPrefix}-lt-${Environment}'
+      LaunchTemplateData:
+        ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+        InstanceType: !FindInMap [EnvironmentConfig, !Ref Environment, InstanceType]
+        KeyName: !Ref KeyPairName
+        IamInstanceProfile:
+          Arn: arn:aws:iam::999663561133:instance-profile/LabInstanceProfile
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${ProjectPrefix}-WordPressSGId'
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp2
+              Encrypted: true
+              DeleteOnTermination: true
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash -xe
+              exec > >(tee /var/log/wp-install.log | logger -t wp-install) 2>&1
+
+              echo "=== WordPress AutoInstall Start: $(date) ==="
+              echo "Environment: ${Environment}"
+              echo "EFS ID: ${EFSId}"
+
+              # ── System update ────────────────────────────────────────────
+              dnf update -y
+
+              # ── Instalacja pakietow ──────────────────────────────────────
+              dnf install -y \
+                httpd \
+                amazon-efs-utils \
+                wget \
+                php \
+                php-mysqlnd \
+                php-json \
+                php-gd \
+                php-mbstring \
+                php-xml \
+                php-intl \
+                php-opcache
+
+              # ── Konfiguracja Apache ──────────────────────────────────────
+              cat > /etc/httpd/conf.d/wordpress.conf << 'APACHECONF'
+              <VirtualHost *:80>
+                  DocumentRoot /var/www/html
+                  <Directory /var/www/html>
+                      Options FollowSymLinks
+                      AllowOverride All
+                      Require all granted
+                  </Directory>
+                  <Location /health>
+                      Require all granted
+                  </Location>
+              </VirtualHost>
+              APACHECONF
+
+              # ── Montowanie EFS ───────────────────────────────────────────
+              mkdir -p /var/www/html
+
+              echo "Montowanie EFS ${EFSId}..."
+              MAX_RETRIES=15
+              for i in $(seq 1 $MAX_RETRIES); do
+                mount -t efs -o tls,_netdev ${EFSId}:/ /var/www/html && break
+                echo "Proba $i/$MAX_RETRIES nieudana, czekam 10s..."
+                sleep 10
+              done
+
+              if ! mountpoint -q /var/www/html; then
+                echo "BLAD: Nie mozna zamontowac EFS po $MAX_RETRIES probach!"
+                exit 1
+              fi
+
+              echo "${EFSId}:/ /var/www/html efs tls,_netdev 0 0" >> /etc/fstab
+              echo "EFS zamontowany pomyslnie"
+
+              # ── Instalacja WordPress (tylko raz) ─────────────────────────
+              INSTALLED_FLAG="/var/www/html/.wordpress_installed"
+              LOCK_DIR="/var/www/html/.install_lock"
+
+              if [ ! -f "$INSTALLED_FLAG" ]; then
+                if mkdir "$LOCK_DIR" 2>/dev/null; then
+                  echo "Pierwsza instancja - instalacja WordPress..."
+
+                  cd /tmp
+                  wget -q https://wordpress.org/latest.tar.gz
+                  tar xzf latest.tar.gz
+                  cp -r /tmp/wordpress/* /var/www/html/
+                  rm -rf /tmp/wordpress /tmp/latest.tar.gz
+
+                  cp /var/www/html/wp-config-sample.php /var/www/html/wp-config.php
+
+                  # Pobierz haslo z Secrets Manager
+                  DB_PASSWORD=$(aws secretsmanager get-secret-value \
+                    --secret-id "${DBSecretArn}" \
+                    --region ${AWSRegion} \
+                    --query SecretString --output text \
+                    | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['password'])")
+
+                  sed -i "s/database_name_here/${DBName}/" /var/www/html/wp-config.php
+                  sed -i "s/username_here/${DBUser}/"      /var/www/html/wp-config.php
+                  sed -i "s/password_here/$DB_PASSWORD/"   /var/www/html/wp-config.php
+                  sed -i "s/localhost/${DBEndpoint}/"      /var/www/html/wp-config.php
+
+                  cat > /var/www/html/.htaccess << 'HTEOF'
+              # BEGIN WordPress
+              <IfModule mod_rewrite.c>
+              RewriteEngine On
+              RewriteBase /
+              RewriteRule ^index\.php$ - [L]
+              RewriteCond %{REQUEST_FILENAME} !-f
+              RewriteCond %{REQUEST_FILENAME} !-d
+              RewriteRule . /index.php [L]
+              </IfModule>
+              # END WordPress
+              HTEOF
+
+                  echo "OK" > /var/www/html/health
+                  chown -R apache:apache /var/www/html/
+                  chmod 640 /var/www/html/wp-config.php
+                  touch "$INSTALLED_FLAG"
+                  rmdir "$LOCK_DIR"
+                  echo "WordPress zainstalowany pomyslnie!"
+                else
+                  echo "Czekam na instalacje przez pierwsza instancje..."
+                  for i in $(seq 1 30); do
+                    [ -f "$INSTALLED_FLAG" ] && break
+                    sleep 10
+                  done
+                fi
+              else
+                echo "WordPress juz zainstalowany"
+              fi
+
+              chown -R apache:apache /var/www/html/
+              usermod -a -G apache ec2-user
+              systemctl enable httpd
+              systemctl start httpd
+
+              echo "=== WordPress AutoInstall Zakonczony: $(date) ==="
+            - EFSId:
+                Fn::ImportValue: !Sub '${ProjectPrefix}-EFSId'
+              DBEndpoint:
+                Fn::ImportValue: !Sub '${ProjectPrefix}-DBEndpoint'
+              DBName:
+                Fn::ImportValue: !Sub '${ProjectPrefix}-DBName'
+              DBUser:
+                Fn::ImportValue: !Sub '${ProjectPrefix}-DBUser'
+              AWSRegion: !Ref "AWS::Region"
+              DBSecretArn:
+                Fn::ImportValue: !Sub '${ProjectPrefix}-DBSecretArn'
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${ProjectPrefix}-wordpress-${Environment}'
+              - Key: Environment
+                Value: !Ref Environment
+
+  # ── APPLICATION LOAD BALANCER ─────────────────────────────────────────────
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectPrefix}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PublicSubnet1'
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PublicSubnet2'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-ALBSGId'
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '60'
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: 'true'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-alb'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── TARGET GROUP ──────────────────────────────────────────────────────────
+  WordPressTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectPrefix}-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectPrefix}-VpcId'
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: stickiness.enabled
+          Value: 'true'
+        - Key: stickiness.type
+          Value: lb_cookie
+        - Key: stickiness.lb_cookie.duration_seconds
+          Value: '86400'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-tg'
+
+  # ── ALB LISTENER ──────────────────────────────────────────────────────────
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WordPressTargetGroup
+
+  # ── AUTO SCALING GROUP ────────────────────────────────────────────────────
+  WordPressASG:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectPrefix}-asg'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WordPressLaunchTemplate
+        Version: !GetAtt WordPressLaunchTemplate.LatestVersionNumber
+      MinSize: !FindInMap [EnvironmentConfig, !Ref Environment, ASGMin]
+      MaxSize: !FindInMap [EnvironmentConfig, !Ref Environment, ASGMax]
+      DesiredCapacity: !FindInMap [EnvironmentConfig, !Ref Environment, ASGDesired]
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateAppSubnet1'
+        - Fn::ImportValue: !Sub '${ProjectPrefix}-PrivateAppSubnet2'
+      TargetGroupARNs:
+        - !Ref WordPressTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-wordpress-${Environment}'
+          PropagateAtLaunch: true
+        - Key: Environment
+          Value: !Ref Environment
+          PropagateAtLaunch: true
+
+  # ── SCALING POLICY ────────────────────────────────────────────────────────
+  CPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WordPressASG
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !FindInMap [EnvironmentConfig, !Ref Environment, ScalingCPUTarget]
+
+  # ── CLOUDWATCH ALARM ──────────────────────────────────────────────────────
+  HighCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectPrefix}-high-cpu'
+      AlarmDescription: !Sub 'CPU > 80% przez 5 minut w ${Environment}'
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref WordPressASG
+
+Outputs:
+  WordPressURL:
+    Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}'
+    Description: URL do strony WordPress (przez ALB)
+
+  ALBDNSName:
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectPrefix}-ALBDns'
+
+  ASGName:
+    Value: !Ref WordPressASG
+    Description: Nazwa Auto Scaling Group
+
+  LaunchTemplateId:
+    Value: !Ref WordPressLaunchTemplate
+    Description: ID Launch Template
